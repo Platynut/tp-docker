@@ -1,0 +1,170 @@
+services:
+  catalog-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${CATALOG_DB_USER}
+      POSTGRES_PASSWORD: ${CATALOG_DB_PASSWORD}
+      POSTGRES_DB: ${CATALOG_DB_NAME}
+    volumes:
+      - catalog_pgdata:/var/lib/postgresql/data
+    networks:
+      - db-catalog-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${CATALOG_DB_USER} -d ${CATALOG_DB_NAME}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  orders-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${ORDERS_DB_USER}
+      POSTGRES_PASSWORD: ${ORDERS_DB_PASSWORD}
+      POSTGRES_DB: ${ORDERS_DB_NAME}
+    volumes:
+      - orders_pgdata:/var/lib/postgresql/data
+      - ./db/orders-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    networks:
+      - db-orders-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ORDERS_DB_USER} -d ${ORDERS_DB_NAME}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  mailpit:
+    image: axllent/mailpit
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_WEB_PORT:-8025}:8025"
+    networks:
+      - backend
+
+  seed:
+    build: ./catalog-api
+    command: ["python", "seed.py"]
+    restart: "no"
+    environment:
+      DB_HOST: catalog-db
+      DB_PORT: 5432
+      DB_USER: ${CATALOG_DB_USER}
+      DB_PASSWORD: ${CATALOG_DB_PASSWORD}
+      DB_NAME: ${CATALOG_DB_NAME}
+      DEPLOYED_BY: ${DEPLOYED_BY}
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+    networks:
+      - db-catalog-net
+
+  catalog-api:
+    build: ./catalog-api
+    restart: unless-stopped
+    environment:
+      DB_HOST: catalog-db
+      DB_PORT: 5432
+      DB_USER: ${CATALOG_DB_USER}
+      DB_PASSWORD: ${CATALOG_DB_PASSWORD}
+      DB_NAME: ${CATALOG_DB_NAME}
+      DEPLOYED_BY: ${DEPLOYED_BY}
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+    networks:
+      - frontend
+      - backend
+      - db-catalog-net
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  orders-api:
+    build: ./orders-api
+    restart: unless-stopped
+    environment:
+      DB_HOST: orders-db
+      DB_PORT: 5432
+      DB_USER: ${ORDERS_DB_USER}
+      DB_PASSWORD: ${ORDERS_DB_PASSWORD}
+      DB_NAME: ${ORDERS_DB_NAME}
+      CATALOG_URL: http://catalog-api:8000
+      REDIS_URL: redis://redis:6379
+      QUEUE_NAME: ${QUEUE_NAME:-tickets}
+      PORT: 4000
+    depends_on:
+      orders-db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      catalog-api:
+        condition: service_healthy
+    networks:
+      - frontend
+      - backend
+      - db-orders-net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:4000/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  worker:
+    build: ./worker
+    restart: unless-stopped
+    environment:
+      REDIS_URL: redis://redis:6379
+      ORDERS_URL: http://orders-api:4000
+      SMTP_HOST: mailpit
+      SMTP_PORT: 1025
+      DEPLOYED_BY: ${DEPLOYED_BY}
+      QUEUE_NAME: ${QUEUE_NAME:-tickets}
+      MAIL_FROM: ${MAIL_FROM:-billetterie@quickticket.test}
+      PROCESSING_SECONDS: ${PROCESSING_SECONDS:-3}
+    depends_on:
+      redis:
+        condition: service_healthy
+      orders-api:
+        condition: service_healthy
+    networks:
+      - backend
+
+  web:
+    build: ./web
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8080}:80"
+    environment:
+      CATALOG_URL: http://catalog-api:8000
+      ORDERS_URL: http://orders-api:4000
+    depends_on:
+      catalog-api:
+        condition: service_healthy
+      orders-api:
+        condition: service_healthy
+    networks:
+      - frontend
+
+volumes:
+  catalog_pgdata:
+  orders_pgdata:
+
+networks:
+  frontend:
+  backend:
+  db-catalog-net:
+  db-orders-net:
